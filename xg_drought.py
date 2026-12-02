@@ -9,7 +9,7 @@ starts again at zero, and nothing carries over from the season before.
   python xg_drought.py --test     sends one sample email to SMTP_USER only, changes nothing else
   DRY_RUN=1 python xg_drought.py  prints the emails instead of sending them, changes nothing
 """
-import bisect, csv, io, json, os, smtplib, sys, urllib.error, urllib.request, zipfile
+import bisect, csv, html, io, json, os, re, smtplib, sys, urllib.error, urllib.request, zipfile
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -241,7 +241,7 @@ PAGE = r"""<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jost:wght@200;300;400;500&family=Michroma&display=swap">
 <style>
-:root{--bg:#0e0a07;--bone:#eadfce;--mute:#a3917d;--line:#35271d;--track:#2b1f16;--hot:#ff7a2f;--glow:rgba(255,122,47,.45);--ice:#7cc3cf;--dust:#9a7650;--edge:#5a4332;--watch:75%;color-scheme:dark}
+:root{--bg:#0e0a07;--bone:#eadfce;--mute:#a3917d;--line:#35271d;--track:#2b1f16;--hot:#ff7a2f;--glow:rgba(255,122,47,.45);--ice:#7cc3cf;--dust:#9a7650;--edge:#5a4332;--watch:__WATCHPCT__;color-scheme:dark}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html{background:var(--bg)}
@@ -306,19 +306,16 @@ footer{color:var(--mute);font-size:.85rem;margin-top:26px}
 <body>
 <main>
 <h1>xG since last goal</h1>
-<p class="upd" id="upd"></p>
+<p class="upd" id="upd">__UPD__</p>
 <section class="hero">
   <p class="k">Highest this season</p>
-  <h2 id="topname"></h2>
-  <p id="topline"></p>
-  <div class="scale" aria-hidden="true">
-    <div class="strip" id="strip"><b class="mark" id="wmark"></b><b class="mark" id="tmark"></b></div>
-    <span class="lab" id="wlab"></span><span class="lab" id="tlab"></span>
-  </div>
+  <h2 id="topname">__TOPNAME__</h2>
+  <p id="topline">__TOPLINE__</p>
+  <div class="scale" aria-hidden="true">__STRIP__</div>
 </section>
-<p id="sum"></p>
-<p id="fast"></p>
-<p id="sub" hidden>Want an email when someone gets close? <a id="sublink" href="#">Subscribe here</a>.</p>
+<p id="sum">__SUM__</p>
+<p id="fast">__FAST__</p>
+__SUB__
 <div class="controls">
   <label class="f">Find a player<input id="q" type="search" placeholder="Name"></label>
   <label class="f">Team<select id="team"><option value="">All teams</option></select></label>
@@ -326,10 +323,11 @@ footer{color:var(--mute);font-size:.85rem;margin-top:26px}
 </div>
 <div class="wrap"><table>
   <thead><tr><th>Player</th><th class="opt">Progress</th><th class="n">xG</th><th class="n">Games</th><th>Status</th></tr></thead>
-  <tbody id="body"></tbody>
+  <tbody id="body">__ROWS__</tbody>
 </table></div>
 <div class="empty" id="empty" hidden>No players match.</div>
 <p><button id="more" hidden>Show more players</button></p>
+__NOSCRIPT__
 <details><summary>How to read this</summary>
 <p>Expected goals (xG) rates each shot by how likely it was to score. Adding those up since a player’s last goal shows how many good chances they have had without scoring. A high number means they are getting looks and may be due.</p>
 <p>Every season is counted on its own. Nothing carries over from last season, so when a player has not scored yet this season, the count starts on opening night.</p>
@@ -339,7 +337,7 @@ footer{color:var(--mute);font-size:.85rem;margin-top:26px}
 <footer><p>xG data from MoneyPuck.com. Updated once a day.</p></footer>
 </main>
 <script>
-const D = __DATA__, T = __TARGET__, W = __WATCH__, UPDATED = __UPDATED__, FORM = __FORM__, SEASON = __SEASON__;
+const D = __DATA__, T = __TARGET__;
 const $ = id => document.getElementById(id);
 const LABEL = ["Building", "Getting close", "Reached"], CLS = ["", "near", "hit"];
 const SORTS = {
@@ -348,42 +346,12 @@ const SORTS = {
 };
 const gm = n => n + (n === 1 ? " game" : " games");
 let shown = 40;
-document.documentElement.style.setProperty("--watch", Math.min(100, W / T * 100) + "%");
-$("upd").textContent = SEASON + " season. Updated " + UPDATED + " (UTC).";
-const reached = D.filter(p => p[5] === 2), near = D.filter(p => p[5] === 1).length;
-$("sum").textContent = reached.length + (reached.length === 1 ? " player has" : " players have") + " reached " + T + " xG since their last goal. " +
-  near + (near === 1 ? " more is" : " more are") + " between " + W + " and " + T + ".";
-if (reached.length) {
-  const f = reached.reduce((a, b) => (b[7] < a[7] ? b : a));
-  $("fast").textContent = "Fastest build this season: " + f[0] + ", " + gm(f[7]) + ".";
-}
-const top = D[0];
-$("topname").textContent = top[0];
-$("topline").textContent = top[5] === 2
-  ? top[2].toFixed(2) + " xG since the last goal. Reached in " + gm(top[7]) + "."
-  : top[2].toFixed(2) + " xG in " + gm(top[3]) + " so far" + (top[4] ? "" : ", no goal yet this season") + ".";
-const axisMax = Math.max(T, top[2]) * 1.1, pos = v => (v / axisMax * 100) + "%";
-D.forEach((p, i) => {
-  if (p[2] < 1) return;
-  const t = document.createElement("i");
-  t.className = "tick" + (p[5] === 2 ? " hit" : p[5] === 1 ? " near" : "") + (i === 0 ? " lead" : "");
-  t.style.left = pos(p[2]);
-  $("strip").appendChild(t);
-});
-$("wmark").style.left = pos(W); $("tmark").style.left = pos(T);
-$("wlab").style.left = pos(W); $("tlab").style.left = pos(T);
-$("wlab").textContent = W; $("tlab").textContent = T;
-if (FORM && /^https?:\/\//.test(FORM)) { $("sublink").href = FORM; $("sub").hidden = false; }
-[...new Set(D.map(p => p[1]))].filter(Boolean).sort().forEach(t => {
-  const o = document.createElement("option"); o.value = o.textContent = t; $("team").appendChild(o);
-});
 function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
 function render() {
   const q = $("q").value.trim().toLowerCase(), team = $("team").value;
   const list = D.filter(p => (!team || p[1] === team) && (!q || p[0].toLowerCase().includes(q))).sort(SORTS[$("sort").value]);
   const filtered = Boolean(q || team), limit = filtered ? 100 : shown;
-  const body = $("body"); body.textContent = "";
-  list.slice(0, limit).forEach(p => {
+  const rows = list.slice(0, limit).map(p => {
     const tr = document.createElement("tr"); tr.className = CLS[p[5]];
     const c1 = cell(p[0]), sub = document.createElement("span");
     sub.className = "sub"; sub.textContent = p[1] + (p[4] ? "" : " (no goal yet this season)");
@@ -395,35 +363,106 @@ function render() {
     tr.appendChild(cell(p[2].toFixed(2), "n x")); tr.appendChild(cell(p[3], "n"));
     const label = p[5] === 2 ? "Reached in " + gm(p[7]) : LABEL[p[5]];
     tr.appendChild(cell(label + (p[6] ? " (new today)" : ""), "tag"));
-    body.appendChild(tr);
+    return tr;
   });
+  const body = $("body"); body.textContent = "";
+  rows.forEach(tr => body.appendChild(tr));
   $("empty").hidden = list.length > 0;
   $("more").hidden = filtered || list.length <= limit;
 }
-$("q").addEventListener("input", render);
-$("team").addEventListener("change", render);
-$("sort").addEventListener("change", render);
-$("more").addEventListener("click", () => { shown += 40; render(); });
-render();
+try {
+  [...new Set(D.map(p => p[1]))].filter(Boolean).sort().forEach(t => {
+    const o = document.createElement("option"); o.value = o.textContent = t; $("team").appendChild(o);
+  });
+  $("q").addEventListener("input", render);
+  $("team").addEventListener("change", render);
+  $("sort").addEventListener("change", render);
+  $("more").addEventListener("click", () => { shown += 40; render(); });
+  render();
+} catch (e) { /* the page above is already complete without scripts */ }
 </script>
 </body>
 </html>
 """
 
 
+def gm(n):
+    return f"{n} game" + ("" if n == 1 else "s")
+
+
+def row_html(r):
+    cls = {"": "", "approaching": "near", "reached": "hit"}[r["status"]]
+    if r["status"] == "reached":
+        label = f"Reached in {gm(r['to_target'])}"
+    else:
+        label = {"": "Building", "approaching": "Getting close"}[r["status"]]
+    if r["new"]:
+        label += " (new today)"
+    sub = r["team"] + ("" if r["seen_goal"] else " (no goal yet this season)")
+    pct = min(100, r["xg"] / TARGET * 100)
+    return (f'<tr class="{cls}"><td>{html.escape(r["name"])}<span class="sub">{html.escape(sub)}</span></td>'
+            f'<td class="opt"><div class="gauge" role="img" aria-label="{r["xg"]:.2f} of {TARGET:g} xG">'
+            f'<i style="width:{pct:.1f}%"></i></div></td>'
+            f'<td class="n x">{r["xg"]:.2f}</td><td class="n">{r["games"]}</td>'
+            f'<td class="tag">{html.escape(label)}</td></tr>')
+
+
+def static_parts(ordered, season, now):
+    """Everything the visitor needs to see, written straight into the page (no script needed)."""
+    esc = html.escape
+    top = ordered[0]
+    reached = [r for r in ordered if r["status"] == "reached"]
+    near = sum(1 for r in ordered if r["status"] == "approaching")
+    n = len(reached)
+    summary = (f"{n} {'player has' if n == 1 else 'players have'} reached {TARGET:g} xG since their last goal. "
+               f"{near} {'more is' if near == 1 else 'more are'} between {WATCH_XG:g} and {TARGET:g}.")
+    fast = ""
+    if reached:
+        f = min(reached, key=lambda r: r["to_target"])
+        fast = f"Fastest build this season: {f['name']}, {gm(f['to_target'])}."
+    if top["status"] == "reached":
+        topline = f"{top['xg']:.2f} xG since the last goal. Reached in {gm(top['to_target'])}."
+    else:
+        topline = (f"{top['xg']:.2f} xG in {gm(top['games'])} so far"
+                   + ("" if top["seen_goal"] else ", no goal yet this season") + ".")
+    axis = max(TARGET, top["xg"]) * 1.1
+
+    def pos(v):
+        return f"{v / axis * 100:.2f}%"
+
+    ticks = []
+    for i, r in enumerate(ordered):
+        if r["xg"] < 1:
+            continue
+        cls = "tick" + {"reached": " hit", "approaching": " near", "": ""}[r["status"]] + (" lead" if i == 0 else "")
+        ticks.append(f'<i class="{cls}" style="left:{pos(r["xg"])}"></i>')
+    strip = (f'<div class="strip" id="strip"><b class="mark" style="left:{pos(WATCH_XG)}"></b>'
+             f'<b class="mark" style="left:{pos(TARGET)}"></b>{"".join(ticks)}</div>'
+             f'<span class="lab" style="left:{pos(WATCH_XG)}">{WATCH_XG:g}</span>'
+             f'<span class="lab" style="left:{pos(TARGET)}">{TARGET:g}</span>')
+    sub = ""
+    if FORM_URL.startswith(("http://", "https://")):
+        sub = (f'<p id="sub">Want an email when someone gets close? '
+               f'<a href="{esc(FORM_URL)}">Subscribe here</a>.</p>')
+    noscript = (f'<noscript><p class="empty">Showing the top 60 of {len(ordered)} players. '
+                'Turn on JavaScript to search and sort everyone.</p></noscript>')
+    return dict(UPD=esc(f"{season_label(season)} season. Updated {now:%B} {now.day}, {now.year} (UTC)."),
+                SUM=esc(summary), FAST=esc(fast), TOPNAME=esc(top["name"]), TOPLINE=esc(topline),
+                STRIP=strip, SUB=sub, ROWS="".join(row_html(r) for r in ordered[:60]), NOSCRIPT=noscript,
+                WATCHPCT=f"{min(100, WATCH_XG / TARGET * 100):.1f}%")
+
+
 def write_dashboard(rows, season):
-    """Writes docs/index.html: a static page with today's numbers built in."""
+    """Writes docs/index.html: the page with today's numbers written into it."""
     now = datetime.now(timezone.utc)
     codes = {"": 0, "approaching": 1, "reached": 2}
+    ordered = sorted(rows, key=lambda r: -r["xg"])  # everyone, so a player who just scored is still searchable
     data = [[r["name"], r["team"], r["xg"], r["games"], int(r["seen_goal"]), codes[r["status"]],
-             int(r["new"]), r["to_target"]]
-            for r in sorted(rows, key=lambda r: -r["xg"])]  # everyone, so a player who just scored is still searchable
-    page = (PAGE.replace("__TARGET__", json.dumps(TARGET))
-                .replace("__WATCH__", json.dumps(WATCH_XG))
-                .replace("__UPDATED__", json.dumps(f"{now.strftime('%B')} {now.day}, {now.year}"))
-                .replace("__FORM__", json.dumps(FORM_URL))
-                .replace("__SEASON__", json.dumps(season_label(season)))
-                .replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/")))
+             int(r["new"]), r["to_target"]] for r in ordered]
+    parts = static_parts(ordered, season, now)
+    parts["DATA"] = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    parts["TARGET"] = json.dumps(TARGET)
+    page = re.sub(r"__([A-Z]+)__", lambda m: parts[m.group(1)], PAGE)
     folder = Path(__file__).with_name("docs")
     folder.mkdir(exist_ok=True)
     (folder / "index.html").write_text(page, encoding="utf-8")
