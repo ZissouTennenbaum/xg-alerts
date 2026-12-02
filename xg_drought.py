@@ -20,9 +20,9 @@ def current_season_start():
     return t.year if t.month >= 10 else t.year - 1
 
 
-TARGET = float(os.getenv("TARGET_XG") or 5)   # xG since last goal that counts as "reached"
-APPROACH = 0.8                                # "getting close" starts at 80% of the target
-SEASON_ENV = os.getenv("SEASON")              # optional: force one season, e.g. 2025 for 2025-26
+TARGET = float(os.getenv("TARGET_XG") or 5)       # xG since last goal that counts as "reached"
+WATCH_XG = float(os.getenv("WATCH_XG") or 3.75)   # "getting close" starts here
+SEASON_ENV = os.getenv("SEASON")                  # optional: force one season, e.g. 2025 for 2025-26
 SEASON = int(SEASON_ENV) if SEASON_ENV else current_season_start()
 URL = os.getenv("XG_URL_TEMPLATE") or "https://peter-tanner.com/moneypuck/downloads/shots_{year}.zip"
 OUT = Path(__file__).with_name("xg_output")
@@ -58,15 +58,19 @@ def read_shots(year):
 
 
 def load_season(year):
-    """Reads ONE season. A game's id starts with its season (2026020123 is the 2026-27 season),
-    so any row from another season is thrown away, even if it is sitting in the same file."""
+    """Reads ONE season. MoneyPuck's game ids are short numbers that repeat from season to season,
+    so a shot's season comes from the file's own `season` column. Anything from another season
+    is thrown away, even if it is sitting in the same file."""
     by, team_games = {}, {}
     for r in read_shots(year):
-        gid = int(r["game_id"])
-        if gid // 1_000_000 != year:
+        sv = (r.get("season") or "").strip()
+        if sv.isdigit() and int(sv) != year:
             continue
+        gid = int(float(r["game_id"]))
         team = r["teamCode"]
-        team_games.setdefault(team, set()).add(gid)   # every game this team has played so far
+        for t in (team, r.get("homeTeamCode"), r.get("awayTeamCode")):
+            if t:
+                team_games.setdefault(t, set()).add(gid)   # every game this team has played so far
         if not r.get("shooterName") or not r.get("shooterPlayerId"):
             continue
         p = by.setdefault(r["shooterPlayerId"], {"name": r["shooterName"], "shots": []})
@@ -76,38 +80,45 @@ def load_season(year):
     return by, team_games
 
 
-def compute():
-    year = SEASON
+def get_season(year):
+    """Returns the season's data, or None if the file is not published yet or has no shots."""
     try:
-        by, team_games = load_season(year)
+        data = load_season(year)
     except urllib.error.HTTPError as e:
-        if e.code == 404 and not SEASON_ENV:   # early October: the new season's file is not out yet
-            year -= 1
-            print(f"Note: no shot file for {year + 1} yet. Showing {season_label(year)} until it appears.")
-            try:
-                by, team_games = load_season(year)
-            except urllib.error.URLError as e2:
-                raise SystemExit(f"Could not download the {year} shot data: {e2}")
-        else:
-            raise SystemExit(f"Could not download the {year} shot data: {e}")
+        if e.code == 404:
+            return None
+        raise SystemExit(f"Could not download the {year} shot data: {e}")
     except urllib.error.URLError as e:
         raise SystemExit(f"Could not download the {year} shot data: {e}")
+    return data if data[0] else None
+
+
+def compute():
+    year = SEASON
+    data = get_season(year)
+    if data is None and not SEASON_ENV:   # early October: the new season's file is not out yet
+        print(f"Note: no shots for {season_label(year)} yet. Showing {season_label(year - 1)} until they appear.")
+        year -= 1
+        data = get_season(year)
+    if data is None:
+        raise SystemExit(f"No shots were found for the {season_label(year)} season in the MoneyPuck file, "
+                         "so nothing was changed. If this keeps happening, tell Claude.")
+    by, team_games = data
 
     games_by_team = {t: sorted(g) for t, g in team_games.items()}
     rows = []
     for pid, p in by.items():
         p["shots"].sort()  # game, period, clock
-        xg = n = goal_game = 0        # goal_game 0 means: no goal yet this season
+        xg = goal_game = 0            # goal_game 0 means: no goal yet this season
         seen = False
         hit_game = hit_team = None    # where the count first reached the target
         for g, _per, _t, _s, x, goal, team in p["shots"]:
             if goal:
-                xg = n = 0
+                xg = 0
                 goal_game, seen = g, True
                 hit_game = hit_team = None
                 continue
             xg += x
-            n += 1
             if hit_game is None and round(xg, 2) >= TARGET:
                 hit_game, hit_team = g, team
         team = p["shots"][-1][6]
@@ -117,13 +128,13 @@ def compute():
         if hit_game is not None:                                    # team games it took to reach the target
             theirs = games_by_team[hit_team]
             to_target = max(1, bisect.bisect_right(theirs, hit_game) - bisect.bisect_right(theirs, goal_game))
-        rows.append(dict(id=pid, name=p["name"], team=team, xg=round(xg, 2), shots=n, games=games,
+        rows.append(dict(id=pid, name=p["name"], team=team, xg=round(xg, 2), games=games,
                          to_target=to_target, seen_goal=seen))
     return rows, year
 
 
 def status(x):
-    return "reached" if x >= TARGET else "approaching" if x >= TARGET * APPROACH else ""
+    return "reached" if x >= TARGET else "approaching" if x >= WATCH_XG else ""
 
 
 def mark_new(rows, prev):
@@ -148,7 +159,7 @@ def build_email(rows, season, test=False):
     hit = sorted((r for r in rows if r["new"] and r["status"] == "reached"), key=lambda r: (r["to_target"], -r["xg"]))
     near = [r for r in rows if r["new"] and r["status"] == "approaching"]
     current = sorted((r for r in rows if r["status"]), key=lambda r: -r["xg"])
-    floor = f"{APPROACH * TARGET:g}"
+    floor = f"{WATCH_XG:g}"
     out = ["This is a test email. Nothing below is a real new alert.", ""] if test else []
     out += [f"{season_label(season)} season. Counts start over every season.", ""]
     if hit:
@@ -224,94 +235,144 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>xG since last goal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jost:wght@200;300;400;500&family=Michroma&display=swap">
 <style>
-:root{--bg:#eef3f7;--panel:#fff;--ink:#14202b;--mute:#5b6b79;--line:#d3dde5;--red:#c8102e;--amber:#a85f00;--blue:#1f5f8b;--track:#dde6ed;color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#0e1923;--panel:#162531;--ink:#e6eef5;--mute:#93a5b4;--line:#27394a;--red:#ff4d63;--amber:#f0a030;--blue:#6bb4e6;--track:#223445}}
+:root{--bg:#0e0a07;--bone:#eadfce;--mute:#a3917d;--line:#35271d;--track:#2b1f16;--hot:#ff7a2f;--glow:rgba(255,122,47,.45);--ice:#7cc3cf;--dust:#9a7650;--edge:#5a4332;--watch:75%;color-scheme:dark}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
-main{max-width:920px;margin:0 auto;padding:24px 16px 48px}
-h1{font:700 2.2rem/1.1 "Barlow Condensed","Arial Narrow",system-ui,sans-serif;margin:0 0 6px}
-.lead{margin:0 0 4px;color:var(--mute);max-width:62ch}
-.upd{margin:0 0 18px;color:var(--mute);font-size:.9rem}
-#sum{font-weight:600;margin:0 0 6px}
-#fast{margin:0 0 14px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
-.controls{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:12px}
+html{background:var(--bg)}
+body{margin:0;min-height:100vh;color:var(--bone);font:400 17px/1.55 "Jost","Helvetica Neue",Arial,sans-serif;
+  background:radial-gradient(90% 55% at 50% -8%,rgba(214,98,32,.55) 0%,rgba(120,50,18,.35) 35%,rgba(14,10,7,0) 72%),linear-gradient(180deg,#1b110a 0%,var(--bg) 62%);background-attachment:fixed}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.07;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")}
+main{position:relative;max-width:980px;margin:0 auto;padding:56px 20px 64px}
+h1{font:400 clamp(1.1rem,3.4vw,1.65rem)/1.25 "Michroma","Eurostile","Arial Black",sans-serif;letter-spacing:.14em;text-transform:uppercase;margin:0 0 8px}
+.upd{margin:0;color:var(--mute);font-size:.95rem}
+.hero{margin:52px 0 30px}
+.hero .k{color:var(--mute);margin:0 0 6px}
+#topname{font:200 clamp(2.5rem,9vw,5.4rem)/1.02 "Jost","Helvetica Neue",Arial,sans-serif;margin:0;letter-spacing:-.01em}
+#topline{font-size:1.15rem;color:var(--hot);margin:12px 0 34px}
+.scale{position:relative;height:72px}
+.strip{position:absolute;left:0;right:0;top:0;height:46px;border-bottom:1px solid var(--edge)}
+.tick{position:absolute;bottom:0;width:2px;height:14px;background:var(--mute);opacity:.32}
+.tick.near{height:24px;background:var(--ice);opacity:.95}
+.tick.hit{height:32px;background:var(--hot);opacity:1;box-shadow:0 0 10px var(--glow)}
+.tick.lead{height:46px;width:3px;background:var(--bone);opacity:1;box-shadow:0 0 12px var(--glow)}
+.mark{position:absolute;top:0;bottom:-8px;width:0;border-left:1px dashed var(--dust)}
+.lab{position:absolute;top:52px;transform:translateX(-50%);font-size:.85rem;color:var(--mute);white-space:nowrap}
+#sum{font-weight:500;margin:6px 0 2px}
+#fast{margin:0 0 6px;color:var(--mute)}
+#sub{margin:6px 0 0;color:var(--mute)}
+a{color:var(--ice)}
+.controls{display:flex;flex-wrap:wrap;gap:22px;margin:34px 0 10px}
 label.f{display:flex;flex-direction:column;font-size:.85rem;color:var(--mute);gap:4px}
-input,select,button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
-input{width:200px}
-button{cursor:pointer;padding:8px 14px}
-:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+input,select{font:inherit;color:var(--bone);background:transparent;border:0;border-bottom:1px solid var(--edge);border-radius:0;padding:6px 2px;min-width:170px}
+select option{background:#1b110a;color:var(--bone)}
+input::placeholder{color:#7a6755}
+button{font:inherit;color:var(--bone);background:transparent;border:1px solid var(--edge);padding:10px 20px;cursor:pointer}
+button:hover{border-color:var(--hot);color:var(--hot)}
+:focus-visible{outline:2px solid var(--ice);outline-offset:3px}
 .wrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;min-width:520px}
-th{text-align:left;font-weight:600;color:var(--mute);font-size:.85rem;padding:6px 8px;border-bottom:1px solid var(--line)}
-td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{text-align:left;font-weight:400;color:var(--mute);font-size:.9rem;padding:8px 10px;border-bottom:1px solid var(--edge)}
+td{padding:13px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody tr:hover{background:rgba(255,122,47,.06)}
 .n{text-align:right;font-variant-numeric:tabular-nums}
-.sub{display:block;font-size:.8rem;color:var(--mute)}
-.gauge{height:10px;background:var(--track);border-radius:5px 0 0 5px;border-right:3px solid var(--red);min-width:120px;overflow:hidden}
-.gauge i{display:block;height:100%;background:var(--blue)}
-tr.near .gauge i{background:var(--amber)}
-tr.hit .gauge i{background:var(--red)}
-.tag{font-weight:600;font-size:.85rem}
-tr.near .tag{color:var(--amber)}
-tr.hit .tag{color:var(--red)}
-tr.near td:first-child{box-shadow:inset 4px 0 0 var(--amber)}
-tr.hit td:first-child{box-shadow:inset 4px 0 0 var(--red)}
-.empty{color:var(--mute);padding:14px 0}
-details{color:var(--mute);margin-top:6px}
-details p{max-width:66ch}
-footer{color:var(--mute);font-size:.85rem}
-@media (max-width:560px){.opt{display:none}table{min-width:0}.gauge{min-width:70px}}
+.x{font-weight:500;font-size:1.1rem}
+.sub{display:block;font-size:.85rem;color:var(--mute)}
+.gauge{position:relative;height:4px;background:var(--track);min-width:130px}
+.gauge i{display:block;height:100%;background:var(--dust)}
+.gauge::after{content:"";position:absolute;left:var(--watch);top:-4px;bottom:-4px;width:1px;background:var(--mute);opacity:.7}
+tr.near .gauge i{background:var(--ice)}
+tr.hit .gauge i{background:var(--hot);box-shadow:0 0 10px var(--glow)}
+.tag{color:var(--mute)}
+tr.near .tag{color:var(--ice)}
+tr.hit .tag{color:var(--hot)}
+tr.near td:first-child{box-shadow:inset 2px 0 0 var(--ice)}
+tr.hit td:first-child{box-shadow:inset 2px 0 0 var(--hot)}
+.empty{color:var(--mute);padding:16px 0}
+details{color:var(--mute);margin-top:22px}
+summary{cursor:pointer}
+details p{max-width:64ch}
+footer{color:var(--mute);font-size:.85rem;margin-top:26px}
+@media (prefers-reduced-motion:no-preference){.strip{animation:rise 1.4s ease-out both}@keyframes rise{from{opacity:0}to{opacity:1}}}
+@media (max-width:560px){.opt{display:none}table{min-width:0}main{padding-top:36px}.hero{margin-top:36px}}
 </style>
 </head>
 <body>
 <main>
 <h1>xG since last goal</h1>
-<p class="lead">Which NHL skaters are due? This adds up the expected goals from every shot a player has taken since they last scored this season.</p>
 <p class="upd" id="upd"></p>
+<section class="hero">
+  <p class="k">Highest this season</p>
+  <h2 id="topname"></h2>
+  <p id="topline"></p>
+  <div class="scale" aria-hidden="true">
+    <div class="strip" id="strip"><b class="mark" id="wmark"></b><b class="mark" id="tmark"></b></div>
+    <span class="lab" id="wlab"></span><span class="lab" id="tlab"></span>
+  </div>
+</section>
 <p id="sum"></p>
 <p id="fast"></p>
 <p id="sub" hidden>Want an email when someone gets close? <a id="sublink" href="#">Subscribe here</a>.</p>
-<div class="panel">
-  <div class="controls">
-    <label class="f">Find a player<input id="q" type="search" placeholder="Name"></label>
-    <label class="f">Team<select id="team"><option value="">All teams</option></select></label>
-    <label class="f">Sort by<select id="sort"><option value="xg">Most xG since last goal</option><option value="fast">Fastest to reach the target</option></select></label>
-  </div>
-  <div class="wrap"><table>
-    <thead><tr><th>Player</th><th>Progress to goal line</th><th class="n">xG</th><th class="n opt">Shots</th><th class="n opt">Games</th><th>Status</th></tr></thead>
-    <tbody id="body"></tbody>
-  </table></div>
-  <div class="empty" id="empty" hidden>No players match.</div>
-  <p><button id="more" hidden>Show more players</button></p>
+<div class="controls">
+  <label class="f">Find a player<input id="q" type="search" placeholder="Name"></label>
+  <label class="f">Team<select id="team"><option value="">All teams</option></select></label>
+  <label class="f">Sort by<select id="sort"><option value="xg">Most xG since last goal</option><option value="fast">Fastest to reach the target</option></select></label>
 </div>
+<div class="wrap"><table>
+  <thead><tr><th>Player</th><th class="opt">Progress</th><th class="n">xG</th><th class="n">Games</th><th>Status</th></tr></thead>
+  <tbody id="body"></tbody>
+</table></div>
+<div class="empty" id="empty" hidden>No players match.</div>
+<p><button id="more" hidden>Show more players</button></p>
 <details><summary>How to read this</summary>
 <p>Expected goals (xG) rates each shot by how likely it was to score. Adding those up since a player’s last goal shows how many good chances they have had without scoring. A high number means they are getting looks and may be due.</p>
 <p>Every season is counted on its own. Nothing carries over from last season, so when a player has not scored yet this season, the count starts on opening night.</p>
-<p>The red line at the end of each bar is the target. Shots are unblocked attempts. Games counts the games the player’s team has played since his last goal, so games he missed to injury are counted too. “Reached in 9 games” means it took 9 team games after his last goal to pile up the target xG, and a lower number means a faster build-up.</p>
+<p>The strip near the top plots every player with at least 1 xG. Dashed lines mark where a player starts to count as getting close and where they reach the target. The thin mark on each progress bar shows the same getting-close point.</p>
+<p>Games counts the games the player’s team has played since the last goal, so games a player missed to injury are counted too. “Reached in 9 games” means it took 9 team games after the last goal to pile up the target xG, and a lower number means a faster build-up.</p>
 </details>
 <footer><p>xG data from MoneyPuck.com. Updated once a day.</p></footer>
 </main>
 <script>
-const D = __DATA__, T = __TARGET__, UPDATED = __UPDATED__, FORM = __FORM__, SEASON = __SEASON__;
+const D = __DATA__, T = __TARGET__, W = __WATCH__, UPDATED = __UPDATED__, FORM = __FORM__, SEASON = __SEASON__;
 const $ = id => document.getElementById(id);
 const LABEL = ["Building", "Getting close", "Reached"], CLS = ["", "near", "hit"];
 const SORTS = {
   xg: (a, b) => b[2] - a[2],
-  fast: (a, b) => (a[8] || 99999) - (b[8] || 99999) || b[2] - a[2]
+  fast: (a, b) => (a[7] || 99999) - (b[7] || 99999) || b[2] - a[2]
 };
 const gm = n => n + (n === 1 ? " game" : " games");
 let shown = 40;
+document.documentElement.style.setProperty("--watch", Math.min(100, W / T * 100) + "%");
 $("upd").textContent = SEASON + " season. Updated " + UPDATED + " (UTC).";
-const reached = D.filter(p => p[6] === 2), near = D.filter(p => p[6] === 1).length;
+const reached = D.filter(p => p[5] === 2), near = D.filter(p => p[5] === 1).length;
 $("sum").textContent = reached.length + (reached.length === 1 ? " player has" : " players have") + " reached " + T + " xG since their last goal. " +
-  near + (near === 1 ? " more is" : " more are") + " within 20% of it.";
+  near + (near === 1 ? " more is" : " more are") + " between " + W + " and " + T + ".";
 if (reached.length) {
-  const f = reached.reduce((a, b) => (b[8] < a[8] ? b : a));
-  $("fast").textContent = "Fastest build this season: " + f[0] + ", " + gm(f[8]) + ".";
+  const f = reached.reduce((a, b) => (b[7] < a[7] ? b : a));
+  $("fast").textContent = "Fastest build this season: " + f[0] + ", " + gm(f[7]) + ".";
 }
+const top = D[0];
+$("topname").textContent = top[0];
+$("topline").textContent = top[5] === 2
+  ? top[2].toFixed(2) + " xG since the last goal. Reached in " + gm(top[7]) + "."
+  : top[2].toFixed(2) + " xG in " + gm(top[3]) + " so far" + (top[4] ? "" : ", no goal yet this season") + ".";
+const axisMax = Math.max(T, top[2]) * 1.1, pos = v => (v / axisMax * 100) + "%";
+D.forEach((p, i) => {
+  if (p[2] < 1) return;
+  const t = document.createElement("i");
+  t.className = "tick" + (p[5] === 2 ? " hit" : p[5] === 1 ? " near" : "") + (i === 0 ? " lead" : "");
+  t.style.left = pos(p[2]);
+  $("strip").appendChild(t);
+});
+$("wmark").style.left = pos(W); $("tmark").style.left = pos(T);
+$("wlab").style.left = pos(W); $("tlab").style.left = pos(T);
+$("wlab").textContent = W; $("tlab").textContent = T;
 if (FORM && /^https?:\/\//.test(FORM)) { $("sublink").href = FORM; $("sub").hidden = false; }
 [...new Set(D.map(p => p[1]))].filter(Boolean).sort().forEach(t => {
   const o = document.createElement("option"); o.value = o.textContent = t; $("team").appendChild(o);
@@ -323,17 +384,17 @@ function render() {
   const filtered = Boolean(q || team), limit = filtered ? 100 : shown;
   const body = $("body"); body.textContent = "";
   list.slice(0, limit).forEach(p => {
-    const tr = document.createElement("tr"); tr.className = CLS[p[6]];
+    const tr = document.createElement("tr"); tr.className = CLS[p[5]];
     const c1 = cell(p[0]), sub = document.createElement("span");
-    sub.className = "sub"; sub.textContent = p[1] + (p[5] ? "" : " (no goal yet this season)");
+    sub.className = "sub"; sub.textContent = p[1] + (p[4] ? "" : " (no goal yet this season)");
     c1.appendChild(sub); tr.appendChild(c1);
     const c2 = document.createElement("td"), g = document.createElement("div"), bar = document.createElement("i");
+    c2.className = "opt";
     g.className = "gauge"; g.setAttribute("role", "img"); g.setAttribute("aria-label", p[2].toFixed(2) + " of " + T + " xG");
     bar.style.width = Math.min(100, p[2] / T * 100) + "%"; g.appendChild(bar); c2.appendChild(g); tr.appendChild(c2);
-    const x = cell(p[2].toFixed(2), "n"); x.style.fontWeight = "700"; tr.appendChild(x);
-    tr.appendChild(cell(p[3], "n opt")); tr.appendChild(cell(p[4], "n opt"));
-    const label = p[6] === 2 ? "Reached in " + gm(p[8]) : LABEL[p[6]];
-    tr.appendChild(cell(label + (p[7] ? " (new today)" : ""), "tag"));
+    tr.appendChild(cell(p[2].toFixed(2), "n x")); tr.appendChild(cell(p[3], "n"));
+    const label = p[5] === 2 ? "Reached in " + gm(p[7]) : LABEL[p[5]];
+    tr.appendChild(cell(label + (p[6] ? " (new today)" : ""), "tag"));
     body.appendChild(tr);
   });
   $("empty").hidden = list.length > 0;
@@ -354,10 +415,11 @@ def write_dashboard(rows, season):
     """Writes docs/index.html: a static page with today's numbers built in."""
     now = datetime.now(timezone.utc)
     codes = {"": 0, "approaching": 1, "reached": 2}
-    data = [[r["name"], r["team"], r["xg"], r["shots"], r["games"], int(r["seen_goal"]), codes[r["status"]],
+    data = [[r["name"], r["team"], r["xg"], r["games"], int(r["seen_goal"]), codes[r["status"]],
              int(r["new"]), r["to_target"]]
             for r in sorted(rows, key=lambda r: -r["xg"])]  # everyone, so a player who just scored is still searchable
     page = (PAGE.replace("__TARGET__", json.dumps(TARGET))
+                .replace("__WATCH__", json.dumps(WATCH_XG))
                 .replace("__UPDATED__", json.dumps(f"{now.strftime('%B')} {now.day}, {now.year}"))
                 .replace("__FORM__", json.dumps(FORM_URL))
                 .replace("__SEASON__", json.dumps(season_label(season)))
