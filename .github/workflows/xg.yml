@@ -11,6 +11,11 @@ on:
         default: normal
 permissions:
   contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: xg-alerts
+  cancel-in-progress: false
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -25,6 +30,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SUBSCRIBERS_CSV_URL: ${{ secrets.SUBSCRIBERS_CSV_URL }}
           FORM_URL: ${{ secrets.FORM_URL }}
+          DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: python xg_drought.py ${{ inputs.mode == 'test' && '--test' || '' }}
       - name: Save starting point
         if: ${{ inputs.mode != 'test' }}
@@ -34,3 +40,18 @@ jobs:
           git add xg_output/state.json
           git commit -m "update state" || echo "nothing to save"
           git push
+      - name: Package dashboard
+        if: ${{ inputs.mode != 'test' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+  deploy:
+    needs: run
+    if: ${{ inputs.mode != 'test' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
